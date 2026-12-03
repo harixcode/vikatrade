@@ -3,11 +3,15 @@
 import { useState, useMemo } from "react";
 import {
   DailyPnL,
+  ManualPrices,
   MonthlyPnL,
   OrderRecord,
+  applyManualPrices,
   calculateDailyPnL,
   calculateMonthlyPnL,
   calculateWeeklyPnL,
+  countUnresolvedMarketOrders,
+  needsManualPrice,
   WeeklyPnL,
 } from "../lib/csvParser";
 
@@ -31,12 +35,26 @@ function pnlBg(n: number): string {
 
 type ViewMode = "calendar" | "weekly" | "monthly";
 
-export default function PnLCalendar({ records }: { records: OrderRecord[] }) {
+export default function PnLCalendar({
+  records,
+  manualPrices = {},
+  onSetManualPrice,
+}: {
+  records: OrderRecord[];
+  manualPrices?: ManualPrices;
+  onSetManualPrice?: (dedupeKey: string, price: number) => void;
+}) {
   const [viewMode, setViewMode] = useState<ViewMode>("calendar");
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
   const [selectedDay, setSelectedDay] = useState<DailyPnL | null>(null);
 
-  const dailyData = useMemo(() => calculateDailyPnL(records), [records]);
+  const resolvedRecords = useMemo(() => applyManualPrices(records, manualPrices), [records, manualPrices]);
+  const unresolvedMarketCount = useMemo(
+    () => countUnresolvedMarketOrders(records, manualPrices),
+    [records, manualPrices]
+  );
+
+  const dailyData = useMemo(() => calculateDailyPnL(resolvedRecords), [resolvedRecords]);
   const weeklyData = useMemo(() => calculateWeeklyPnL(dailyData), [dailyData]);
   const monthlyData = useMemo(() => calculateMonthlyPnL(dailyData), [dailyData]);
 
@@ -59,11 +77,17 @@ export default function PnLCalendar({ records }: { records: OrderRecord[] }) {
 
   const dayTradesForSelected = useMemo(() => {
     if (!selectedDay) return [];
-    return records.filter((r) => r.tradingDate === selectedDay.date);
-  }, [selectedDay, records]);
+    return resolvedRecords.filter((r) => r.tradingDate === selectedDay.date);
+  }, [selectedDay, resolvedRecords]);
 
   return (
     <div className="space-y-6">
+      {unresolvedMarketCount > 0 && (
+        <div className="rounded-lg border border-yellow-300 bg-yellow-50 px-4 py-3 text-sm text-yellow-900 dark:border-yellow-800 dark:bg-yellow-900/20 dark:text-yellow-200">
+          {unresolvedMarketCount} market order{unresolvedMarketCount === 1 ? "" : "s"} missing fill price
+          — open a day and enter the actual fill price to fix P&L.
+        </div>
+      )}
       {/* Summary Cards */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
         <SummaryCard label={isMonthFiltered ? `P&L (${activeMonthData!.label})` : "Total P&L"} value={formatCurrency(displayPnL)} color={pnlColor(displayPnL)} />
@@ -107,7 +131,14 @@ export default function PnLCalendar({ records }: { records: OrderRecord[] }) {
 
       {/* Day Detail Modal */}
       {selectedDay && (
-        <DayDetail day={selectedDay} trades={dayTradesForSelected} allRecords={records} onClose={() => setSelectedDay(null)} />
+        <DayDetail
+          day={selectedDay}
+          trades={dayTradesForSelected}
+          allRecords={resolvedRecords}
+          manualPrices={manualPrices}
+          onSetManualPrice={onSetManualPrice}
+          onClose={() => setSelectedDay(null)}
+        />
       )}
     </div>
   );
@@ -343,11 +374,15 @@ function DayDetail({
   day,
   trades,
   allRecords,
+  manualPrices,
+  onSetManualPrice,
   onClose,
 }: {
   day: DailyPnL;
   trades: OrderRecord[];
   allRecords: OrderRecord[];
+  manualPrices: ManualPrices;
+  onSetManualPrice?: (dedupeKey: string, price: number) => void;
   onClose: () => void;
 }) {
   // Group trades by contract (symbol + strike + expiry + type)
@@ -622,8 +657,26 @@ function DayDetail({
                             {t.side}
                           </td>
                           <td className="py-1.5 text-gray-700 dark:text-gray-300">{t.filledQty} contracts</td>
-                          <td className="py-1.5 text-gray-700 dark:text-gray-300">@ ${t.avgPrice.toFixed(2)}</td>
+                          <td className="py-1.5 text-gray-700 dark:text-gray-300">
+                            {needsManualPrice(t, manualPrices) ? (
+                              <ManualPriceInput
+                                dedupeKey={t.dedupeKey}
+                                onSave={onSetManualPrice}
+                              />
+                            ) : (
+                              <>
+                                @ ${t.avgPrice.toFixed(2)}
+                                {t.isMarketOrder && (
+                                  <span className="ml-1 text-[10px] text-yellow-600 dark:text-yellow-400">manual</span>
+                                )}
+                              </>
+                            )}
+                          </td>
                           <td className={`py-1.5 text-right font-medium ${t.side === "BUY" ? "text-red-400" : "text-green-400"}`}>
+                            {needsManualPrice(t, manualPrices) ? (
+                              <span className="text-yellow-600 dark:text-yellow-400 text-xs">Enter price</span>
+                            ) : (
+                              <>
                             {t.side === "SELL" && sellCostBasis.has(t) && (() => {
                               const cost = sellCostBasis.get(t)!;
                               const pctChange = ((t.avgPrice - cost) / cost) * 100;
@@ -634,6 +687,8 @@ function DayDetail({
                               );
                             })()}
                             {t.side === "BUY" ? "-" : "+"}${(t.avgPrice * t.filledQty * 100).toFixed(2)}
+                              </>
+                            )}
                           </td>
                           <td className="py-1.5 pr-3 text-right text-gray-400 dark:text-gray-500 whitespace-nowrap">
                             {t.filledTime
@@ -654,6 +709,49 @@ function DayDetail({
           })}
         </div>
       </div>
+    </div>
+  );
+}
+
+function ManualPriceInput({
+  dedupeKey,
+  onSave,
+}: {
+  dedupeKey: string;
+  onSave?: (dedupeKey: string, price: number) => void;
+}) {
+  const [value, setValue] = useState("");
+
+  const handleSave = () => {
+    const price = parseFloat(value);
+    if (!onSave || isNaN(price) || price <= 0) return;
+    onSave(dedupeKey, price);
+    setValue("");
+  };
+
+  return (
+    <div className="flex items-center gap-1">
+      <span className="text-[10px] text-yellow-600 dark:text-yellow-400">@market</span>
+      <input
+        type="number"
+        step="0.01"
+        min="0"
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") handleSave();
+        }}
+        placeholder="0.00"
+        className="w-16 rounded border border-yellow-400 bg-white px-1.5 py-0.5 text-xs text-gray-900 dark:border-yellow-700 dark:bg-gray-900 dark:text-white"
+      />
+      <button
+        type="button"
+        onClick={handleSave}
+        disabled={!value || parseFloat(value) <= 0}
+        className="rounded bg-yellow-500 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-yellow-600 disabled:opacity-40"
+      >
+        Save
+      </button>
     </div>
   );
 }

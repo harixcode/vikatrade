@@ -15,6 +15,18 @@ export interface OrderRecord {
   filledTime: Date | null; // UTC for display conversion
   tradingDate: string; // YYYY-MM-DD in US Eastern time (for grouping)
   rawSymbol: string;
+  dedupeKey: string; // stable identity for merge/dedup across uploads
+  isMarketOrder: boolean; // CSV had @market — fill price must be entered manually
+}
+
+export function getOrderDedupeKey(
+  rawSymbol: string,
+  side: string,
+  qty: string,
+  price: string,
+  placedTime: string
+): string {
+  return `${rawSymbol}|${side}|${qty}|${price}|${placedTime}`;
 }
 
 export interface DailyPnL {
@@ -150,15 +162,28 @@ function parseExpiryDate(expiry: string): string {
   return `${year}-${month}-${day}`;
 }
 
-function parsePrice(raw: string): number {
-  // Format: "@0.10\n0.10" - second line is avg fill price
-  const lines = raw.split("\n").map((l) => l.trim());
-  if (lines.length >= 2 && lines[1] !== "-") {
-    return parseFloat(lines[1]);
+function parsePrice(raw: string): { price: number; isMarket: boolean } {
+  const lines = raw.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  const firstLine = lines[0]?.toLowerCase() ?? "";
+
+  // Webull market orders: "@MARKET" with no fill price line
+  if (firstLine === "@market") {
+    return { price: 0, isMarket: true };
   }
-  // Fallback to limit price
-  const match = lines[0].match(/@([\d.]+)/);
-  return match ? parseFloat(match[1]) : 0;
+
+  // Limit orders: "@1.36\n1.36" — second line is the actual fill price
+  if (lines.length >= 2 && lines[1] !== "-") {
+    const price = parseFloat(lines[1]);
+    if (!isNaN(price)) return { price, isMarket: false };
+  }
+
+  const match = lines[0]?.match(/@([\d.]+)/);
+  if (match) {
+    const price = parseFloat(match[1]);
+    return { price: isNaN(price) ? 0 : price, isMarket: false };
+  }
+
+  return { price: 0, isMarket: false };
 }
 
 function parseQty(raw: string): { filled: number; total: number } {
@@ -207,7 +232,7 @@ export function parseOrderCSV(csvText: string): OrderRecord[] {
   for (const row of dataRows) {
     if (row.length < 8) continue;
 
-    const [rawSymbol, side, status, qty, price, , placedTime, filledTime] = row;
+    const [rawSymbol, side, status, qty, priceRaw, , placedTime, filledTime] = row;
 
     // Only filled options orders
     if (status !== "Filled") continue;
@@ -215,13 +240,14 @@ export function parseOrderCSV(csvText: string): OrderRecord[] {
     if (!parsed) continue; // Skip stocks
 
     // Deduplicate - every row appears twice
-    const dedupeKey = `${rawSymbol}|${side}|${qty}|${price}|${placedTime}`;
+    const dedupeKey = getOrderDedupeKey(rawSymbol, side, qty, priceRaw, placedTime);
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
     const { filled, total } = parseQty(qty);
     if (filled === 0) continue;
 
+    const { price: avgPrice, isMarket } = parsePrice(priceRaw);
     const placedParsed = parseDate(placedTime);
     const filledParsed = parseDate(filledTime);
     if (!placedParsed) continue;
@@ -236,11 +262,13 @@ export function parseOrderCSV(csvText: string): OrderRecord[] {
       status: "Filled",
       filledQty: filled,
       totalQty: total,
-      avgPrice: parsePrice(price),
+      avgPrice,
       placedTime: placedParsed.utc,
       filledTime: filledParsed?.utc ?? null,
       tradingDate: filledParsed?.usDate ?? placedParsed.usDate,
       rawSymbol,
+      dedupeKey,
+      isMarketOrder: isMarket,
     });
   }
 
@@ -427,4 +455,29 @@ export function calculateMonthlyPnL(dailyData: DailyPnL[]): MonthlyPnL[] {
   }
 
   return Array.from(monthMap.values()).sort((a, b) => a.month.localeCompare(b.month));
+}
+
+export type ManualPrices = Record<string, number>;
+
+export function getEffectivePrice(record: OrderRecord, manualPrices: ManualPrices): number {
+  const override = manualPrices[record.dedupeKey];
+  if (override !== undefined) return override;
+  return record.avgPrice;
+}
+
+export function needsManualPrice(record: OrderRecord, manualPrices: ManualPrices): boolean {
+  if (manualPrices[record.dedupeKey] !== undefined) return false;
+  return record.isMarketOrder || record.avgPrice === 0;
+}
+
+export function applyManualPrices(records: OrderRecord[], manualPrices: ManualPrices): OrderRecord[] {
+  return records.map((record) => {
+    const override = manualPrices[record.dedupeKey];
+    if (override === undefined) return record;
+    return { ...record, avgPrice: override };
+  });
+}
+
+export function countUnresolvedMarketOrders(records: OrderRecord[], manualPrices: ManualPrices): number {
+  return records.filter((record) => needsManualPrice(record, manualPrices)).length;
 }

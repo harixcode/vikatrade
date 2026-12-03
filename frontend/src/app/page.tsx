@@ -5,7 +5,9 @@ import { api } from "../lib/api";
 import AccountOverview from "../components/AccountOverview";
 import OpenPositions from "../components/OpenPositions";
 import TradeHistory from "../components/TradeHistory";
-import { parseOrderCSV, OrderRecord } from "../lib/csvParser";
+import { parseOrderCSV, ManualPrices, OrderRecord } from "../lib/csvParser";
+import { clearRecords, loadMeta, loadRecords, mergeRecords, saveRecords } from "../lib/csvStorage";
+import { loadManualPrices, saveManualPrice } from "../lib/manualPrices";
 import PnLCalendar from "../components/PnLCalendar";
 
 type Tab = "live" | "pnl";
@@ -38,7 +40,18 @@ export default function Dashboard() {
   // CSV P&L state
   const [csvRecords, setCsvRecords] = useState<OrderRecord[] | null>(null);
   const [csvFileName, setCsvFileName] = useState<string>("");
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [manualPrices, setManualPrices] = useState<ManualPrices>({});
   const [dragOver, setDragOver] = useState(false);
+
+  useEffect(() => {
+    const stored = loadRecords();
+    setManualPrices(loadManualPrices());
+    if (stored.length > 0) {
+      setCsvRecords(stored);
+      setCsvFileName(loadMeta()?.lastFileName ?? "Saved trades");
+    }
+  }, []);
 
   const handleFile = useCallback((file: File) => {
     setCsvFileName(file.name);
@@ -46,9 +59,28 @@ export default function Dashboard() {
     reader.onload = (e) => {
       const text = e.target?.result as string;
       const parsed = parseOrderCSV(text);
-      setCsvRecords(parsed);
+      const { merged, added } = mergeRecords(loadRecords(), parsed);
+      saveRecords(merged, file.name);
+      setCsvRecords(merged);
+      setUploadNotice(
+        added > 0
+          ? `${added} new trade${added === 1 ? "" : "s"} added (${merged.length} total)`
+          : `No new trades — ${merged.length} total in history`
+      );
     };
     reader.readAsText(file);
+  }, []);
+
+  const handleClearHistory = useCallback(() => {
+    clearRecords();
+    setCsvRecords(null);
+    setCsvFileName("");
+    setUploadNotice(null);
+    setManualPrices({});
+  }, []);
+
+  const handleSetManualPrice = useCallback((dedupeKey: string, price: number) => {
+    setManualPrices(saveManualPrice(dedupeKey, price));
   }, []);
 
   const handleDrop = useCallback(
@@ -213,12 +245,18 @@ export default function Dashboard() {
               <div className="flex items-center gap-3">
                 <span className="text-xs text-gray-500">{csvFileName}</span>
                 <span className="text-xs bg-gray-200 text-gray-600 dark:bg-gray-800 dark:text-gray-300 px-2 py-1 rounded">
-                  {csvRecords.length} trades
+                  {csvRecords.length} trades saved
                 </span>
                 <label className="cursor-pointer text-xs text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white underline">
-                  Change file
+                  Upload CSV
                   <input type="file" accept=".csv" onChange={handleInputChange} className="hidden" />
                 </label>
+                <button
+                  onClick={handleClearHistory}
+                  className="text-xs text-gray-500 hover:text-red-600 dark:text-gray-400 dark:hover:text-red-400 underline"
+                >
+                  Clear history
+                </button>
               </div>
             )}
           </div>
@@ -258,6 +296,9 @@ export default function Dashboard() {
                   <input type="file" accept=".csv" onChange={handleInputChange} className="hidden" />
                 </label>
                 <p className="text-xs text-gray-600 mt-4">or drag and drop</p>
+                <p className="text-xs text-gray-500 mt-6 max-w-md mx-auto">
+                  Trades are saved locally in your browser. Upload again anytime — only new trades are added.
+                </p>
               </div>
             ) : csvRecords.length === 0 ? (
               <div className="text-center py-16">
@@ -266,15 +307,24 @@ export default function Dashboard() {
                   <p className="text-gray-500 dark:text-gray-400 mb-4">
                   The file didn&apos;t contain any filled options trades (CALL/PUT).
                 </p>
-                <button
-                  onClick={() => { setCsvRecords(null); setCsvFileName(""); }}
-                  className="text-blue-600 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300 underline"
-                >
+                <label className="cursor-pointer text-blue-600 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300 underline">
                   Try another file
-                </button>
+                  <input type="file" accept=".csv" onChange={handleInputChange} className="hidden" />
+                </label>
               </div>
             ) : (
-              <PnLCalendar records={csvRecords} />
+              <>
+                {uploadNotice && (
+                  <div className="mb-4 rounded-lg border border-green-300 bg-green-50 px-4 py-2 text-sm text-green-800 dark:border-green-800 dark:bg-green-900/20 dark:text-green-300">
+                    {uploadNotice}
+                  </div>
+                )}
+                <PnLCalendar
+                  records={csvRecords}
+                  manualPrices={manualPrices}
+                  onSetManualPrice={handleSetManualPrice}
+                />
+              </>
             )}
           </>
         )}
